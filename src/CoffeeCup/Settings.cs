@@ -4,6 +4,18 @@ using Microsoft.Win32;
 
 namespace CoffeeCup
 {
+    /// <summary>What happens to the screen while CoffeeCup keeps the PC awake.</summary>
+    internal enum ScreenMode
+    {
+        /// <summary>The display stays on.</summary>
+        KeepOn = 0,
+        /// <summary>The display stays on but goes black after an idle delay (Modern Standby laptops
+        /// enter standby whenever the display turns off, so this keeps them running).</summary>
+        Darken = 1,
+        /// <summary>Windows may turn the display off; on Modern Standby laptops that means standby.</summary>
+        AllowOff = 2,
+    }
+
     /// <summary>Per-user preferences, stored under HKCU\Software\CoffeeCup.</summary>
     internal sealed class Settings
     {
@@ -11,7 +23,10 @@ namespace CoffeeCup
         private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string RunValueName = "CoffeeCup";
 
-        public bool KeepDisplayOn { get; set; } = true;
+        public ScreenMode Screen { get; set; } = ScreenMode.Darken;
+
+        /// <summary>Idle minutes before the screen goes dark in <see cref="ScreenMode.Darken"/>.</summary>
+        public int DarkenAfterMinutes { get; set; } = 5;
         public bool StartActive { get; set; }
 
         /// <summary>While awake, set "when I close the lid" to Do nothing.</summary>
@@ -31,7 +46,11 @@ namespace CoffeeCup
                 using (var key = Registry.CurrentUser.OpenSubKey(KeyPath))
                 {
                     if (key == null) return s;
-                    s.KeepDisplayOn = ReadInt(key, nameof(KeepDisplayOn), 1) != 0;
+                    if (key.GetValue(nameof(Screen)) is int mode && Enum.IsDefined(typeof(ScreenMode), mode))
+                        s.Screen = (ScreenMode)mode;
+                    else if (key.GetValue("KeepDisplayOn") is int keepOn) // settings from 1.0.3 and earlier
+                        s.Screen = keepOn != 0 ? ScreenMode.KeepOn : ScreenMode.Darken;
+                    s.DarkenAfterMinutes = Math.Max(1, ReadInt(key, nameof(DarkenAfterMinutes), 5));
                     s.StartActive = ReadInt(key, nameof(StartActive), 0) != 0;
                     s.StayAwakeLidClosed = ReadInt(key, nameof(StayAwakeLidClosed), 1) != 0;
                     s.DefaultMinutes = Math.Max(0, ReadInt(key, nameof(DefaultMinutes), 0));
@@ -48,7 +67,9 @@ namespace CoffeeCup
             {
                 using (var key = Registry.CurrentUser.CreateSubKey(KeyPath))
                 {
-                    key.SetValue(nameof(KeepDisplayOn), KeepDisplayOn ? 1 : 0, RegistryValueKind.DWord);
+                    key.SetValue(nameof(Screen), (int)Screen, RegistryValueKind.DWord);
+                    key.SetValue(nameof(DarkenAfterMinutes), DarkenAfterMinutes, RegistryValueKind.DWord);
+                    key.DeleteValue("KeepDisplayOn", false);
                     key.SetValue(nameof(StartActive), StartActive ? 1 : 0, RegistryValueKind.DWord);
                     key.SetValue(nameof(StayAwakeLidClosed), StayAwakeLidClosed ? 1 : 0, RegistryValueKind.DWord);
                     key.SetValue(nameof(DefaultMinutes), DefaultMinutes, RegistryValueKind.DWord);

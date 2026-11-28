@@ -10,6 +10,7 @@ namespace CoffeeCup
     internal sealed class TrayApp : ApplicationContext
     {
         private static readonly int[] DurationChoices = { 0, 15, 30, 60, 120, 240, 480 };
+        private static readonly int[] DarkenChoices = { 1, 2, 5, 10, 15, 30 };
 
         private const int FastInterval = 40;   // ms between frames while coffee pours or drains
         private const int SlowInterval = 300;  // ms between steam frames
@@ -21,12 +22,15 @@ namespace CoffeeCup
         private readonly ContextMenuStrip _menu;
         private readonly ToolStripMenuItem _toggleItem;
         private readonly ToolStripMenuItem _durationMenu;
-        private readonly ToolStripMenuItem _keepDisplayItem;
+        private readonly ToolStripMenuItem _screenMenu;
+        private readonly ToolStripMenuItem _darkenAfterMenu;
         private readonly ToolStripMenuItem _lidItem;
         private readonly ToolStripMenuItem _startWithWindowsItem;
         private readonly ToolStripMenuItem _startActiveItem;
         private readonly System.Windows.Forms.Timer _timer;
         private readonly System.Windows.Forms.Timer _keepAliveTimer;
+        private readonly System.Windows.Forms.Timer _screenTimer;
+        private readonly DarkScreen _darkScreen = new DarkScreen();
         private readonly MugRenderer _renderer;
         private readonly Control _invoker;
         private readonly EventWaitHandle _exitEvent;
@@ -43,10 +47,16 @@ namespace CoffeeCup
         private bool _lightTaskbar;
         private bool _warnedAboutSleepSettings;
 
+        // Real (not simulated) user input, for deciding when to darken the screen.
+        private uint _lastSeenInputTick;
+        private uint _lastRealInputTick;
+        private uint _realInputTickWhenDarkened;
+
         public TrayApp()
         {
             // Put back power settings left overridden by a previous run that didn't exit cleanly.
             PowerPlanOverride.Restore();
+            DarkScreen.RestoreBrightness();
 
             _invoker = new Control();
             _ = _invoker.Handle; // create the handle so BeginInvoke works from other threads
@@ -70,7 +80,30 @@ namespace CoffeeCup
                 _durationMenu.DropDownItems.Add(item);
             }
 
-            _keepDisplayItem = new ToolStripMenuItem("Keep screen on", null, (s, e) => SetKeepDisplayOn(!_settings.KeepDisplayOn));
+            _screenMenu = new ToolStripMenuItem("Screen");
+            _screenMenu.DropDownItems.Add(new ToolStripMenuItem("Keep screen on", null, (s, e) => SetScreenMode(ScreenMode.KeepOn))
+            {
+                Tag = ScreenMode.KeepOn,
+                ToolTipText = "The screen stays on while the mug is on.",
+            });
+            _screenMenu.DropDownItems.Add(new ToolStripMenuItem("Darken screen when idle", null, (s, e) => SetScreenMode(ScreenMode.Darken))
+            {
+                Tag = ScreenMode.Darken,
+                ToolTipText = "Instead of turning off, the screen goes black. Move the mouse or press a key to bring it back. Keeps laptops that use Modern Standby fully running.",
+            });
+            _screenMenu.DropDownItems.Add(new ToolStripMenuItem("Let screen turn off (some laptops will sleep)", null, (s, e) => SetScreenMode(ScreenMode.AllowOff))
+            {
+                Tag = ScreenMode.AllowOff,
+                ToolTipText = "Windows turns the screen off as usual. On Modern Standby laptops that puts the PC into standby.",
+            });
+            _screenMenu.DropDownItems.Add(new ToolStripSeparator());
+            _darkenAfterMenu = new ToolStripMenuItem("Darken after");
+            foreach (int minutes in DarkenChoices)
+            {
+                int m = minutes;
+                _darkenAfterMenu.DropDownItems.Add(new ToolStripMenuItem(m == 1 ? "1 minute" : m + " minutes", null, (s, e) => SetDarkenAfter(m)) { Tag = m });
+            }
+            _screenMenu.DropDownItems.Add(_darkenAfterMenu);
             _lidItem = new ToolStripMenuItem("Stay awake with lid closed", null, (s, e) => SetStayAwakeLidClosed(!_settings.StayAwakeLidClosed))
             {
                 ToolTipText = "While the mug is on, closing the lid does nothing. Careful: a running laptop in a bag gets hot.",
@@ -88,7 +121,7 @@ namespace CoffeeCup
                 _toggleItem,
                 _durationMenu,
                 new ToolStripSeparator(),
-                _keepDisplayItem,
+                _screenMenu,
                 _lidItem,
                 _startWithWindowsItem,
                 _startActiveItem,
@@ -108,6 +141,9 @@ namespace CoffeeCup
 
             _keepAliveTimer = new System.Windows.Forms.Timer { Interval = 15000 };
             _keepAliveTimer.Tick += (s, e) => KeepAlive();
+
+            _screenTimer = new System.Windows.Forms.Timer { Interval = 1000 };
+            _screenTimer.Tick += (s, e) => CheckScreen();
 
             SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
             SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
@@ -160,9 +196,10 @@ namespace CoffeeCup
             {
                 _sessionEndUtc = null;
             }
-            Power.KeepAwake(_settings.KeepDisplayOn);
+            Power.KeepAwake(KeepDisplayOn);
             OverridePowerPlan();
             _keepAliveTimer.Start();
+            StartScreenWatch();
             StartAnimating();
         }
 
@@ -171,17 +208,32 @@ namespace CoffeeCup
             _active = false;
             _sessionEndUtc = null;
             _keepAliveTimer.Stop();
+            StopScreenWatch();
             Power.AllowSleep();
             PowerPlanOverride.Restore();
             StartAnimating();
         }
 
-        private void SetKeepDisplayOn(bool value)
+        /// <summary>Darken mode needs the display kept on too, or Windows would turn it off first.</summary>
+        private bool KeepDisplayOn => _settings.Screen != ScreenMode.AllowOff;
+
+        private void SetScreenMode(ScreenMode mode)
         {
-            _settings.KeepDisplayOn = value;
+            _settings.Screen = mode;
             _settings.Save();
-            if (_active) Power.KeepAwake(value);
+            if (_active)
+            {
+                Power.KeepAwake(KeepDisplayOn);
+                StopScreenWatch();
+                StartScreenWatch();
+            }
             UpdateTooltip();
+        }
+
+        private void SetDarkenAfter(int minutes)
+        {
+            _settings.DarkenAfterMinutes = minutes;
+            SetScreenMode(ScreenMode.Darken); // choosing a delay implies darkening
         }
 
         private void SetStayAwakeLidClosed(bool value)
@@ -223,14 +275,15 @@ namespace CoffeeCup
                 _notify.ShowBalloonTip(6000, "CoffeeCup can't change your power settings",
                     lid
                         ? "Your PC may still sleep when the screen turns off or the lid is closed."
-                        : "Your PC may still sleep while the screen is off. Tick \"Keep screen on\" to make sure it stays awake.",
+                        : "Your PC may still sleep while the screen is off. Choose Screen > Keep screen on or Darken screen when idle.",
                     ToolTipIcon.Warning);
             }
         }
 
         private void OnSessionEnding(object sender, SessionEndingEventArgs e)
         {
-            // Signing out or shutting down: don't leave the PC set to never sleep.
+            // Signing out or shutting down: don't leave the PC set to never sleep, or the screen dim.
+            _darkScreen.Hide();
             PowerPlanOverride.Restore();
         }
 
@@ -239,10 +292,60 @@ namespace CoffeeCup
         private void KeepAlive()
         {
             if (!_active) return;
-            Power.KeepAwake(_settings.KeepDisplayOn);
-            // A key press also wakes the display, so only use it when the screen should stay on.
-            if (_settings.KeepDisplayOn && Power.IdleTime >= NudgeAfterIdle)
+            Power.KeepAwake(KeepDisplayOn);
+            // A key press also keeps the display on, so only use it when it should stay on
+            // (in Darken mode the display stays on but shows black).
+            if (KeepDisplayOn && Power.IdleTime >= NudgeAfterIdle)
                 Power.SimulateActivity();
+        }
+
+        // ---- Dark screen -----------------------------------------------------------
+
+        private void StartScreenWatch()
+        {
+            if (_settings.Screen != ScreenMode.Darken) return;
+            _lastSeenInputTick = _lastRealInputTick = Power.LastInputTick;
+            _screenTimer.Interval = 1000;
+            _screenTimer.Start();
+        }
+
+        private void StopScreenWatch()
+        {
+            _screenTimer.Stop();
+            _darkScreen.Hide();
+        }
+
+        /// <summary>
+        /// Runs every second in Darken mode (every 250 ms while dark, to wake up promptly). Our own F15 taps count as input to Windows, so input
+        /// that arrives right after one of them is ignored when measuring how long the user has
+        /// been away.
+        /// </summary>
+        private void CheckScreen()
+        {
+            uint last = Power.LastInputTick;
+            if (last != _lastSeenInputTick)
+            {
+                _lastSeenInputTick = last;
+                if (!Power.IsSimulated(last)) _lastRealInputTick = last;
+            }
+
+            if (_darkScreen.IsShown)
+            {
+                if (_lastRealInputTick != _realInputTickWhenDarkened)
+                {
+                    _darkScreen.Hide(); // the user is back
+                    _screenTimer.Interval = 1000;
+                }
+                return;
+            }
+
+            uint idleMs = unchecked((uint)Environment.TickCount - _lastRealInputTick);
+            if (idleMs >= (uint)_settings.DarkenAfterMinutes * 60000u)
+            {
+                _realInputTickWhenDarkened = _lastRealInputTick;
+                _darkScreen.Show();
+                _screenTimer.Interval = 250;
+            }
         }
 
         private TimeSpan? Remaining =>
@@ -318,7 +421,10 @@ namespace CoffeeCup
             }
             else
             {
-                string what = _settings.KeepDisplayOn ? "awake, screen on" : "awake, screen may dim";
+                string what =
+                    _settings.Screen == ScreenMode.KeepOn ? "awake, screen on" :
+                    _settings.Screen == ScreenMode.Darken ? "awake, darkens when idle" :
+                    "awake, screen may turn off";
                 text = Remaining is TimeSpan left
                     ? $"CoffeeCup: {what}, {DescribeRemaining(left)} left"
                     : $"CoffeeCup: {what}";
@@ -334,7 +440,12 @@ namespace CoffeeCup
             _toggleItem.Text = _active ? "Allow sleep" : "Stay awake" + DefaultSuffix();
             foreach (ToolStripMenuItem item in _durationMenu.DropDownItems)
                 item.Checked = (int)item.Tag == _settings.DefaultMinutes;
-            _keepDisplayItem.Checked = _settings.KeepDisplayOn;
+            foreach (ToolStripItem item in _screenMenu.DropDownItems)
+                if (item is ToolStripMenuItem mi && mi.Tag is ScreenMode mode)
+                    mi.Checked = mode == _settings.Screen;
+            foreach (ToolStripMenuItem item in _darkenAfterMenu.DropDownItems)
+                item.Checked = (int)item.Tag == _settings.DarkenAfterMinutes;
+            _darkenAfterMenu.Enabled = _settings.Screen == ScreenMode.Darken;
             _lidItem.Checked = _settings.StayAwakeLidClosed;
             _startWithWindowsItem.Checked = Settings.StartWithWindows;
             _startActiveItem.Checked = _settings.StartActive;
@@ -406,6 +517,7 @@ namespace CoffeeCup
             PowerPlanOverride.Restore();
             _timer.Stop();
             _keepAliveTimer.Stop();
+            StopScreenWatch();
             _notify.Visible = false; // remove the icon now rather than leaving a ghost
             ExitThread();
         }
@@ -423,6 +535,8 @@ namespace CoffeeCup
                 _showEvent.Dispose();
                 _timer.Dispose();
                 _keepAliveTimer.Dispose();
+                _screenTimer.Dispose();
+                _darkScreen.Dispose();
                 _notify.Dispose();
                 _menu.Dispose();
                 _renderer.Dispose();

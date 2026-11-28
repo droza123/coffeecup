@@ -87,21 +87,32 @@ namespace CoffeeCup
         [DllImport("user32.dll", SetLastError = true)]
         private static extern uint SendInput(uint count, Input[] inputs, int size);
 
-        /// <summary>Time since the last keyboard or mouse input in this session.</summary>
-        public static TimeSpan IdleTime
+        private static uint _lastSimulatedTick;
+        private static bool _hasSimulated;
+
+        /// <summary>Tick count (ms) of the last keyboard or mouse input, simulated or real.</summary>
+        public static uint LastInputTick
         {
             get
             {
                 var info = new LastInputInfo { cbSize = (uint)Marshal.SizeOf(typeof(LastInputInfo)) };
-                if (!GetLastInputInfo(ref info)) return TimeSpan.Zero;
-                uint idleMs = unchecked((uint)Environment.TickCount - info.dwTime);
-                return TimeSpan.FromMilliseconds(idleMs);
+                return GetLastInputInfo(ref info) ? info.dwTime : unchecked((uint)Environment.TickCount);
             }
         }
+
+        /// <summary>Time since the last keyboard or mouse input in this session, including our own F15 taps.</summary>
+        public static TimeSpan IdleTime =>
+            TimeSpan.FromMilliseconds(unchecked((uint)Environment.TickCount - LastInputTick));
+
+        /// <summary>True if an input at <paramref name="inputTick"/> was (almost certainly) our own F15 tap.</summary>
+        public static bool IsSimulated(uint inputTick) =>
+            _hasSimulated && unchecked(inputTick - _lastSimulatedTick) < 1000;
 
         /// <summary>Taps F15. Fails harmlessly (e.g. on the lock screen).</summary>
         public static void SimulateActivity()
         {
+            _lastSimulatedTick = unchecked((uint)Environment.TickCount);
+            _hasSimulated = true;
             var inputs = new[]
             {
                 new Input { type = InputKeyboard, u = new InputUnion { ki = new KeybdInput { wVk = VkF15 } } },

@@ -26,7 +26,7 @@ Uninstall it from *Settings → Apps*. That also removes the startup entry and s
 | Double-click the mug | Toggles staying awake, for your chosen duration |
 | Hover | Shows the status and the time left |
 | Right-click → **Stay awake for** | Starts a session of 15 min to 8 h, or indefinitely. The ✓ choice becomes the double-click default |
-| Right-click → **Keep screen on** | On: the display stays on too. Off: only the system stays awake, so the screen can still turn off |
+| Right-click → **Screen** | **Darken screen when idle** (default): the screen goes black and dims after a few minutes idle (choose under *Darken after*). Move the mouse or press a key to bring it back. **Keep screen on**: it stays on. **Let screen turn off**: Windows turns it off as usual, but on laptops with Modern Standby that means standby |
 | Right-click → **Stay awake with lid closed** | On (the default): closing the lid does nothing while the mug is on. Careful: a running laptop in a bag gets hot |
 | Right-click → **Start with Windows** | Launches CoffeeCup when you sign in |
 | Right-click → **Stay awake when CoffeeCup starts** | Activates straight away at launch |
@@ -40,8 +40,8 @@ Settings live in `HKCU\Software\CoffeeCup`.
    the same call PowerToys Awake uses).
 2. Like the original Caffeine, once you've been idle for 30 seconds it taps **F15**, a key almost no app
    reacts to, so Windows sees activity. This is what keeps managed PCs and Modern Standby laptops awake,
-   because those can ignore power requests. This only happens with *Keep screen on* ticked (the default),
-   since a key press also keeps the screen on.
+   because those can ignore power requests. It doesn't happen with *Let screen turn off*, since a key press
+   also keeps the screen on.
 3. It sets your power plan's **Sleep after** and **Hibernate after** timeouts to *Never*, without touching the
    screen timeout. When the mug goes off, or you exit or sign out, it puts your values back. If you change
    them yourself in the meantime, it leaves your change alone. This is what lets a Modern Standby laptop stay awake
@@ -51,6 +51,13 @@ Settings live in `HKCU\Software\CoffeeCup`.
 
    The original values are saved under `HKCU\Software\CoffeeCup\SavedSleepSettings` until restored, so a
    crash can't leave your PC set to never sleep: they're put back the next time CoffeeCup starts.
+
+**Why "Darken screen when idle"?** On laptops with Modern Standby (run `powercfg /a`; look for
+*Standby (S0 Low Power Idle)*), the screen turning off *is* how Windows goes to sleep. No setting stops it, and
+background work such as indexing or downloads gets paused. So CoffeeCup never lets the screen turn off.
+Instead it covers every monitor with black and turns the laptop panel's brightness down. When you come back, it
+restores your brightness, and your brightness is saved first so a crash can't leave the screen dim.
+External monitors just show black at their normal brightness.
 
 Pressing the power button or choosing Sleep yourself still puts the PC to sleep. So does closing the lid, unless
 *Stay awake with lid closed* is ticked.
